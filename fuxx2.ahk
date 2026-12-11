@@ -316,3 +316,11 @@ IsMenuOrSearchOpen() {
         DoHide()
     }
 }
+
+; ============================================================
+; Antigravity 2.0 防误触快捷键屏蔽（仅对 Antigravity.exe 生效）
+; ============================================================
+#HotIf WinActive("ahk_exe Antigravity.exe")
+^+r::return  ; 禁用 Ctrl+Shift+R（防止强制刷新/重登）
+^w::return   ; 禁用 Ctrl+W（防止意外关闭窗口）
+#HotIf
