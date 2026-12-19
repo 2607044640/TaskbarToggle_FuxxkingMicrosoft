@@ -1,14 +1,21 @@
+; ##############################################################################
+; PART 0 | 脚本入口与管理员权限自提（全局公共）
+; ##############################################################################
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 
-; ============================================================
 ; 管理员权限自提
-; ============================================================
 if not A_IsAdmin {
     Run '*RunAs "' A_ScriptFullPath '"'
     ExitApp
 }
 
+; ##############################################################################
+; PART 1 | [核心主程序] Windows 任务栏防误触与自动隐藏引擎（核心隔离区）
+; 说明：以下专职负责底边任务栏保活/隐藏，勿与下方扩展快捷键混写。
+;       在 VS Code 等编辑器中可直接折叠此 #region，防止改扩展时误伤主程序。
+; ##############################################################################
+; #region [CORE] Windows Taskbar Engine (核心主程序，勿随意改动)
 ; ============================================================
 ; 全局配置与状态（fuxx2：极简双条件悬停保活 + 纯净 Win+1/2/3 路由）
 ; 核心交互：
@@ -316,11 +323,242 @@ IsMenuOrSearchOpen() {
         DoHide()
     }
 }
+; #endregion [CORE] Windows Taskbar Engine
 
-; ============================================================
-; Antigravity 2.0 防误触快捷键屏蔽（仅对 Antigravity.exe 生效）
-; ============================================================
+
+; ##############################################################################
+; PART 2 | [独立扩展工具箱] 个人全局快捷键（与任务栏核心完全隔离）
+; 隔离约定：
+;   1. 每个扩展功能用独立 class 封装私有状态/定时器/弹窗，不污染全局命名空间。
+;   2. 应用专属热键必须成对使用 #HotIf ... #HotIf 收尾，避免影响后续模块。
+; ##############################################################################
+
+; #region [EXT-1] Antigravity 2.0 防误触快捷键屏蔽（仅对 Antigravity.exe 生效）
 #HotIf WinActive("ahk_exe Antigravity.exe")
 ^+r::return  ; 禁用 Ctrl+Shift+R（防止强制刷新/重登）
 ^w::return   ; 禁用 Ctrl+W（防止意外关闭窗口）
 #HotIf
+; #endregion [EXT-1] Antigravity 2.0 防误触快捷键屏蔽
+
+; #region [EXT-2] 全局 Windows 音频控制（静音 + 音量加减 + 长按1秒连调）
+; 热键总览（严格限定 Ctrl+Alt，不影响 Ctrl+Alt+Shift+上下 多光标等编辑器热键）：
+;   Ctrl + Alt + M    : 一键静音 / 取消静音
+;   Ctrl + Alt + Up   : 音量 +2%（按住 1 秒后持续连加，松开即停）
+;   Ctrl + Alt + Down : 音量 -2%（按住 1 秒后持续连减，松开即停）
+^!m::AudioHotkeyModule.ToggleMute()
+^!Up::AudioHotkeyModule.OnVolumeKeyDown("Up", AudioHotkeyModule.StepSize)
+^!Up Up::AudioHotkeyModule.OnVolumeKeyUp("Up")
+^!Down::AudioHotkeyModule.OnVolumeKeyDown("Down", -AudioHotkeyModule.StepSize)
+^!Down Up::AudioHotkeyModule.OnVolumeKeyUp("Down")
+
+class AudioHotkeyModule {
+    ; --- 可调手感参数（集中管理） ---
+    static StepSize       := 2     ; 单次/连调步长（%）
+    static HoldDelayMs    := 1000  ; 按住多少毫秒后进入连续加减
+    static RepeatRateMs   := 80    ; 连调间隔（毫秒，约 25%/秒）
+    static ToastTimeoutMs := 1200  ; 右下角小弹窗自动消失时长（毫秒）
+
+    ; --- 内部私有状态（类内完全隔离，不与任务栏核心共享任何变量） ---
+    static _toastGui       := 0
+    static _barCtrl        := 0
+    static _titleCtrl      := 0
+    static _bodyCtrl       := 0
+    static _progCtrl       := 0
+    static _hideTimer      := 0
+
+    static _holdKey        := ""
+    static _holdDelta      := 0
+    static _holdStartTick  := 0
+    static _lastRepeatTick := 0
+    static _holdTimer      := 0
+
+    static __New() {
+        this._hideTimer := ObjBindMethod(this, "HideToast")
+        this._holdTimer := ObjBindMethod(this, "_OnHoldTick")
+    }
+
+    static ToggleMute() {
+        try {
+            SoundSetMute(-1)
+            isMuted := SoundGetMute()
+        } catch {
+            this.ShowToast("⚠️ 无法切换静音", "未检测到可用的 Windows 音频输出设备", "F59E0B", -1, 1800)
+            return
+        }
+
+        vol := -1
+        volPrefix := ""
+        try {
+            vol := Round(SoundGetVolume())
+            volPrefix := "当前音量 " vol "% · "
+        }
+
+        if isMuted {
+            this.ShowToast("🔇 系统已静音", volPrefix "再按 Ctrl+Alt+M 恢复", "EF4444", vol)
+        } else {
+            this.ShowToast("🔊 已恢复声音", volPrefix "按 Ctrl+Alt+M 静音", "22C55E", vol)
+        }
+    }
+
+    static OnVolumeKeyDown(keyName, delta) {
+        ; 吸收系统自带键盘重复事件，严格等满 HoldDelayMs（1秒）后再进入平滑连调
+        if (this._holdKey = keyName)
+            return
+
+        this._holdKey        := keyName
+        this._holdDelta      := delta
+        this._holdStartTick  := A_TickCount
+        this._lastRepeatTick := 0
+
+        this._StepVolume(delta, false)
+        SetTimer(this._holdTimer, 40)
+    }
+
+    static OnVolumeKeyUp(keyName) {
+        if (this._holdKey = keyName)
+            this._StopHold()
+    }
+
+    static _OnHoldTick() {
+        if (this._holdKey = "") {
+            this._StopHold()
+            return
+        }
+
+        ; 只要方向键、Ctrl 或 Alt 任意一个松开，立刻停止连调
+        if !(GetKeyState(this._holdKey, "P") && GetKeyState("Ctrl", "P") && GetKeyState("Alt", "P")) {
+            this._StopHold()
+            return
+        }
+
+        now := A_TickCount
+        if (now - this._holdStartTick < this.HoldDelayMs)
+            return
+
+        if (this._lastRepeatTick = 0 || now - this._lastRepeatTick >= this.RepeatRateMs) {
+            this._lastRepeatTick := now
+            this._StepVolume(this._holdDelta, true)
+        }
+    }
+
+    static _StopHold() {
+        SetTimer(this._holdTimer, 0)
+        this._holdKey        := ""
+        this._holdDelta      := 0
+        this._holdStartTick  := 0
+        this._lastRepeatTick := 0
+    }
+
+    static _StepVolume(delta, isRepeating) {
+        try {
+            curVol  := Round(SoundGetVolume())
+            isMuted := SoundGetMute()
+
+            ; 静音状态下按“加音量”自动解除静音，符合 Windows 原生直觉
+            if (delta > 0 && isMuted) {
+                SoundSetMute(0)
+                isMuted := 0
+            }
+
+            newVol := Min(100, Max(0, curVol + delta))
+            if (newVol != curVol)
+                SoundSetVolume(newVol)
+        } catch {
+            this._StopHold()
+            this.ShowToast("⚠️ 无法调节音量", "未检测到可用的 Windows 音频输出设备", "F59E0B", -1, 1800)
+            return
+        }
+
+        hint := isRepeating ? "连调中… 松开即停" : "Ctrl+Alt+↑/↓ 调节 · 按住 1 秒连调"
+        if isMuted {
+            this.ShowToast("🔇 已静音 · 音量 " newVol "%", hint, "EF4444", newVol)
+        } else if (newVol = 0) {
+            this.ShowToast("🔇 音量 0%", hint, "F59E0B", 0)
+        } else {
+            this.ShowToast("🔊 音量 " newVol "%", hint, "22C55E", newVol)
+        }
+    }
+
+    static ShowToast(title, body, accent := "22C55E", volPercent := -1, durationMs := 0) {
+        if (durationMs <= 0)
+            durationMs := this.ToastTimeoutMs
+
+        ; 若弹窗已存在，直接原地更新文字/色条/进度条，连续调音量时零闪烁
+        if IsObject(this._toastGui) {
+            try {
+                this._barCtrl.Opt("+Background" accent)
+                this._barCtrl.Redraw()
+                this._titleCtrl.Value := title
+                this._bodyCtrl.Value  := body
+                if (volPercent >= 0) {
+                    this._progCtrl.Opt("+c" accent)
+                    this._progCtrl.Value   := volPercent
+                    this._progCtrl.Visible := true
+                } else {
+                    this._progCtrl.Visible := false
+                }
+                SetTimer(this._hideTimer, -durationMs)
+                return
+            } catch {
+                this.HideToast()
+            }
+        }
+
+        cardW := 288
+        cardH := 70
+
+        g := Gui("-Caption +AlwaysOnTop +ToolWindow +E0x08000000")
+        g.BackColor := "1F1F24"
+        g.MarginX := 0
+        g.MarginY := 0
+
+        ; 1px 外边框（#2E2E38）与 4px 左侧状态色条（对齐桌面 desktop_backup.py 风格）
+        g.AddText("x0 y0 w" cardW " h1 Background2E2E38")
+        g.AddText("x0 y" (cardH - 1) " w" cardW " h2 Background2E2E38")
+        g.AddText("x0 y1 w1 h" (cardH - 2) " Background2E2E38")
+        g.AddText("x" (cardW - 1) " y1 w2 h" (cardH - 2) " Background2E2E38")
+        bar := g.AddText("x1 y1 w4 h" (cardH - 2) " Background" accent)
+
+        ; 标题、说明与底部细音量条
+        g.SetFont("s10 bold cF4F4F5", "Microsoft YaHei UI")
+        lblTitle := g.AddText("x17 y10 w" (cardW - 28) " h22 Background1F1F24", title)
+        g.SetFont("s9 norm cD4D4D8", "Microsoft YaHei UI")
+        lblBody := g.AddText("x17 y33 w" (cardW - 28) " h18 Background1F1F24", body)
+        prog := g.AddProgress("x17 y56 w" (cardW - 34) " h4 -Theme +Smooth Background2E2E38 c" accent " Range0-100", Max(0, volPercent))
+        prog.Visible := (volPercent >= 0)
+
+        dismiss := (*) => this.HideToast()
+        bar.OnEvent("Click", dismiss)
+        lblTitle.OnEvent("Click", dismiss)
+        lblBody.OnEvent("Click", dismiss)
+
+        ; 隐藏测量实际物理尺寸，确保高 DPI（125%/150%）下精准贴合主屏工作区右下角
+        g.Show("Hide w" cardW " h" cardH)
+        WinGetPos(, , &physW, &physH, g.Hwnd)
+        MonitorGetWorkArea(MonitorGetPrimary(), &workL, &workT, &workR, &workB)
+        posX := Max(workL + 8, workR - physW - 16)
+        posY := Max(workT + 8, workB - physH - 16)
+
+        this._toastGui  := g
+        this._barCtrl   := bar
+        this._titleCtrl := lblTitle
+        this._bodyCtrl  := lblBody
+        this._progCtrl  := prog
+
+        g.Show("NoActivate x" posX " y" posY)
+        SetTimer(this._hideTimer, -durationMs)
+    }
+
+    static HideToast() {
+        SetTimer(this._hideTimer, 0)
+        if IsObject(this._toastGui) {
+            try this._toastGui.Destroy()
+        }
+        this._toastGui  := 0
+        this._barCtrl   := 0
+        this._titleCtrl := 0
+        this._bodyCtrl  := 0
+        this._progCtrl  := 0
+    }
+}
+; #endregion [EXT-2] 全局 Windows 音频控制
