@@ -340,23 +340,43 @@ IsMenuOrSearchOpen() {
 #HotIf
 ; #endregion [EXT-1] Antigravity 2.0 防误触快捷键屏蔽
 
-; #region [EXT-2] 全局 Windows 音频控制（静音 + 音量加减 + 长按1秒连调）
-; 热键总览（严格限定 Ctrl+Alt，不影响 Ctrl+Alt+Shift+上下 多光标等编辑器热键）：
+; #region [EXT-2] 全局 Windows 音频控制（静音 + 音量加减 + 长按1秒连调 + 输出设备切换）
+; 热键总览（严格限定组合键，不影响任务栏引擎与编辑器多光标热键）：
 ;   Ctrl + Alt + M    : 一键静音 / 取消静音
 ;   Ctrl + Alt + Up   : 音量 +2%（按住 1 秒后持续连加，松开即停）
 ;   Ctrl + Alt + Down : 音量 -2%（按住 1 秒后持续连减，松开即停）
+;   Ctrl + Alt + L    : 切换输出设备（EDIFIER W820NB Stereo 耳机 ↔ Realtek 扬声器）
 ^!m::AudioHotkeyModule.ToggleMute()
 ^!Up::AudioHotkeyModule.OnVolumeKeyDown("Up", AudioHotkeyModule.StepSize)
 ^!Up Up::AudioHotkeyModule.OnVolumeKeyUp("Up")
 ^!Down::AudioHotkeyModule.OnVolumeKeyDown("Down", -AudioHotkeyModule.StepSize)
 ^!Down Up::AudioHotkeyModule.OnVolumeKeyUp("Down")
+^!l::AudioHotkeyModule.ToggleOutputDevice()
 
 class AudioHotkeyModule {
-    ; --- 可调手感参数（集中管理） ---
+    ; --- 可调手感与设备参数（集中管理） ---
     static StepSize       := 2     ; 单次/连调步长（%）
     static HoldDelayMs    := 1000  ; 按住多少毫秒后进入连续加减
     static RepeatRateMs   := 80    ; 连调间隔（毫秒，约 25%/秒）
     static ToastTimeoutMs := 1200  ; 右下角小弹窗自动消失时长（毫秒）
+
+    ; Ctrl+Alt+L 交替切换的两个播放设备（优先精确匹配全名，再按关键字兜底，避免蓝牙重连换 GUID 失效）
+    static OutputDevices := [
+        {
+            title:  "🎧 已切至耳机",
+            short:  "EDIFIER W820NB Stereo",
+            accent: "38BDF8",
+            exact:  "Headphones (EDIFIER W820NB 双金标版 Stereo)",
+            tokens: ["EDIFIER W820NB", "Stereo"]
+        },
+        {
+            title:  "🔈 已切至扬声器",
+            short:  "Speakers (Realtek Audio)",
+            accent: "22C55E",
+            exact:  "Speakers (Realtek(R) Audio)",
+            tokens: ["Speakers", "Realtek"]
+        }
+    ]
 
     ; --- 内部私有状态（类内完全隔离，不与任务栏核心共享任何变量） ---
     static _toastGui       := 0
@@ -397,6 +417,174 @@ class AudioHotkeyModule {
             this.ShowToast("🔇 系统已静音", volPrefix "再按 Ctrl+Alt+M 恢复", "EF4444", vol)
         } else {
             this.ShowToast("🔊 已恢复声音", volPrefix "按 Ctrl+Alt+M 静音", "22C55E", vol)
+        }
+    }
+
+    static ToggleOutputDevice() {
+        info := this._GetPlaybackDevices()
+        if (info.devices.Length = 0) {
+            this.ShowToast("⚠️ 无法切换输出设备", "未检测到可用的 Windows 播放设备", "F59E0B", -1, 1800)
+            return
+        }
+
+        specA := this.OutputDevices[1]
+        specB := this.OutputDevices[2]
+        devA  := this._FindMatchingDevice(info.devices, specA)
+        devB  := this._FindMatchingDevice(info.devices, specB)
+
+        isCurA := (IsObject(devA) && devA.id = info.defaultId)
+        isCurB := (IsObject(devB) && devB.id = info.defaultId)
+
+        targetDev  := 0
+        targetSpec := 0
+        missingSpec := 0
+
+        if isCurA {
+            if IsObject(devB) {
+                targetDev := devB, targetSpec := specB
+            } else {
+                missingSpec := specB
+            }
+        } else if isCurB {
+            if IsObject(devA) {
+                targetDev := devA, targetSpec := specA
+            } else {
+                missingSpec := specA
+            }
+        } else {
+            ; 当前在其它输出设备（如 Pico / Hands-Free）时，优先切到耳机，耳机未连接则切扬声器
+            if IsObject(devA) {
+                targetDev := devA, targetSpec := specA
+            } else if IsObject(devB) {
+                targetDev := devB, targetSpec := specB
+            } else {
+                this.ShowToast("⚠️ 未找到目标输出设备", "耳机与 Realtek 扬声器当前均不可用", "F59E0B", -1, 1800)
+                return
+            }
+        }
+
+        if !IsObject(targetDev) {
+            this.ShowToast("⚠️ 目标设备未连接", missingSpec.short " 当前不可用", "F59E0B", -1, 1800)
+            return
+        }
+
+        if !this._SetDefaultPlaybackDevice(targetDev.id) {
+            this.ShowToast("⚠️ 切换输出设备失败", "系统拒绝切换至 " targetSpec.short, "EF4444", -1, 1800)
+            return
+        }
+
+        vol := -1
+        isMuted := 0
+        try {
+            vol := Round(SoundGetVolume(, targetDev.name))
+            isMuted := SoundGetMute(, targetDev.name)
+        }
+
+        if isMuted {
+            this.ShowToast(targetSpec.title, targetSpec.short " · 🔇 已静音", "EF4444", vol, 1400)
+        } else if (vol >= 0) {
+            this.ShowToast(targetSpec.title, targetSpec.short " · 音量 " vol "%", targetSpec.accent, vol, 1400)
+        } else {
+            this.ShowToast(targetSpec.title, targetSpec.short, targetSpec.accent, -1, 1400)
+        }
+    }
+
+    static _GetPlaybackDevices() {
+        result := { defaultId: "", devices: [] }
+        try {
+            mmEnum := ComObject("{BCDE0395-E52F-467C-8E3D-C4579291692E}", "{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+
+            ; GetDefaultAudioEndpoint(eRender=0, eConsole=0) -> vtable 4
+            if (ComCall(4, mmEnum, "UInt", 0, "UInt", 0, "Ptr*", &pDef := 0) == 0 && pDef) {
+                try {
+                    if (ComCall(5, pDef, "Ptr*", &pId := 0) == 0 && pId) {
+                        result.defaultId := StrGet(pId, "UTF-16")
+                        DllCall("Ole32\CoTaskMemFree", "Ptr", pId)
+                    }
+                } finally {
+                    ObjRelease(pDef)
+                }
+            }
+
+            ; PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
+            pkey := Buffer(20, 0)
+            DllCall("Ole32\CLSIDFromString", "WStr", "{a45c254e-df1c-4efd-8020-67d146a850e0}", "Ptr", pkey)
+            NumPut("UInt", 14, pkey, 16)
+
+            ; EnumAudioEndpoints(eRender=0, DEVICE_STATE_ACTIVE=1) -> vtable 3
+            if (ComCall(3, mmEnum, "UInt", 0, "UInt", 1, "Ptr*", &pColl := 0) == 0 && pColl) {
+                try {
+                    ComCall(3, pColl, "UInt*", &count := 0)
+                    loop count {
+                        if (ComCall(4, pColl, "UInt", A_Index - 1, "Ptr*", &pDev := 0) == 0 && pDev) {
+                            try {
+                                devId := ""
+                                if (ComCall(5, pDev, "Ptr*", &pId := 0) == 0 && pId) {
+                                    devId := StrGet(pId, "UTF-16")
+                                    DllCall("Ole32\CoTaskMemFree", "Ptr", pId)
+                                }
+
+                                devName := ""
+                                if (ComCall(4, pDev, "UInt", 0, "Ptr*", &pStore := 0) == 0 && pStore) {
+                                    try {
+                                        pv := Buffer(A_PtrSize = 8 ? 24 : 16, 0)
+                                        if (ComCall(5, pStore, "Ptr", pkey, "Ptr", pv) == 0) {
+                                            if (NumGet(pv, 0, "UShort") == 31) { ; VT_LPWSTR
+                                                pStr := NumGet(pv, 8, "Ptr")
+                                                if pStr
+                                                    devName := StrGet(pStr, "UTF-16")
+                                            }
+                                            DllCall("Ole32\PropVariantClear", "Ptr", pv)
+                                        }
+                                    } finally {
+                                        ObjRelease(pStore)
+                                    }
+                                }
+
+                                if (devId != "" && devName != "")
+                                    result.devices.Push({ id: devId, name: devName })
+                            } finally {
+                                ObjRelease(pDev)
+                            }
+                        }
+                    }
+                } finally {
+                    ObjRelease(pColl)
+                }
+            }
+        }
+        return result
+    }
+
+    static _FindMatchingDevice(devices, spec) {
+        for dev in devices {
+            if (StrLower(dev.name) = StrLower(spec.exact))
+                return dev
+        }
+        for dev in devices {
+            allMatch := true
+            for tok in spec.tokens {
+                if !InStr(dev.name, tok) {
+                    allMatch := false
+                    break
+                }
+            }
+            if allMatch
+                return dev
+        }
+        return 0
+    }
+
+    static _SetDefaultPlaybackDevice(deviceId) {
+        try {
+            ; IPolicyConfig::SetDefaultEndpoint (vtable 13) -> eConsole(0), eMultimedia(1), eCommunications(2)
+            pc := ComObject("{870af99c-171d-4f9e-af0d-e63df40c2bc9}", "{f8679f50-850a-41cf-9c72-430f290290c8}")
+            hr0 := ComCall(13, pc, "WStr", deviceId, "UInt", 0, "Int")
+            hr1 := ComCall(13, pc, "WStr", deviceId, "UInt", 1, "Int")
+            hr2 := ComCall(13, pc, "WStr", deviceId, "UInt", 2, "Int")
+            return (hr0 == 0 && hr1 == 0 && hr2 == 0)
+        } catch {
+            return false
         }
     }
 
@@ -504,7 +692,7 @@ class AudioHotkeyModule {
             }
         }
 
-        cardW := 288
+        cardW := 304
         cardH := 70
 
         g := Gui("-Caption +AlwaysOnTop +ToolWindow +E0x08000000")
