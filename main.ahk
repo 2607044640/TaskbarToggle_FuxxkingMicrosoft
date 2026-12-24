@@ -750,3 +750,195 @@ class AudioHotkeyModule {
     }
 }
 ; #endregion [EXT-2] 全局 Windows 音频控制
+
+; #region [EXT-3] Godot 最近场景快捷启动面板 (Ctrl + Alt + G)
+; 快捷键：Ctrl + Alt + G  呼出 / 再次按关闭暗黑搜索面板（与任务栏引擎及音频模块完全隔离）
+^!g::GodotLauncherHotkeyModule.Toggle()
+
+class GodotLauncherHotkeyModule {
+    static WindowTitle := "GodotRun Quick Launcher"
+    static PythonwPath := "C:\Users\26070\AppData\Local\Programs\Python\Python38\pythonw.exe"
+    static ScriptPath  := "C:\scripts\GodotRun\godot_launcher_ui.pyw"
+    static WorkDir     := "C:\scripts\GodotRun"
+    static _activateTimer := 0
+    static _activateDeadline := 0
+
+    static __New() {
+        this._activateTimer := ObjBindMethod(this, "_WaitAndActivate")
+    }
+
+    static Toggle() {
+        SetTimer(this._activateTimer, 0)
+        prev := DetectHiddenWindows(false)
+        hwnd := WinExist(this.WindowTitle)
+        DetectHiddenWindows(prev)
+        if hwnd {
+            try WinClose("ahk_id " hwnd)
+            return
+        }
+
+        if !FileExist(this.ScriptPath) {
+            try AudioHotkeyModule.ShowToast("⚠️ 找不到 Godot 面板脚本", this.ScriptPath, "F59E0B", -1, 1800)
+            return
+        }
+
+        ; 解除 Windows 前台焦点锁，允许即将拉起的面板直接接管键盘焦点
+        DllCall("User32\AllowSetForegroundWindow", "UInt", 0xFFFFFFFF)
+
+        pyw := FileExist(this.PythonwPath) ? this.PythonwPath : "pythonw.exe"
+        params := '"' this.ScriptPath '"'
+        launched := false
+
+        ; 通过 Explorer Shell 以普通用户权限启动（避免继承 main.ahk 的管理员权限）
+        try {
+            shell := ComObject("Shell.Application")
+            desktop := shell.Windows.FindWindowSW(0, 0, 8, 0, 1)
+            desktop.Document.Application.ShellExecute(pyw, params, this.WorkDir, "open", 1)
+            launched := true
+        }
+
+        if !launched {
+            try {
+                Run('"' pyw '" ' params, this.WorkDir)
+                launched := true
+            } catch as err {
+                try AudioHotkeyModule.ShowToast("⚠️ 启动 Godot 面板失败", err.Message, "EF4444", -1, 2000)
+                return
+            }
+        }
+
+        ; 非阻塞轮询等待窗口出现并强制激活前台键盘焦点（最多 2.5 秒，绝不阻塞任务栏引擎）
+        this._activateDeadline := A_TickCount + 2500
+        SetTimer(this._activateTimer, 25)
+    }
+
+    static _WaitAndActivate() {
+        if (A_TickCount > this._activateDeadline) {
+            SetTimer(this._activateTimer, 0)
+            return
+        }
+        prev := DetectHiddenWindows(false)
+        hwnd := WinExist(this.WindowTitle)
+        DetectHiddenWindows(prev)
+        if !hwnd
+            return
+
+        try {
+            WinActivate("ahk_id " hwnd)
+            if WinActive("ahk_id " hwnd) {
+                SetTimer(this._activateTimer, 0)
+            }
+        }
+    }
+}
+; #endregion [EXT-3] Godot 最近场景快捷启动面板 (Ctrl + Alt + G)
+
+; #region [EXT-4] 悬浮 Markdown 记事本 (Ctrl + Alt + N)
+; 快捷键：Ctrl + Alt + N  秒开 / 关闭悬浮记事本（纯Qt热驻留秒醒 + 30天自动清理 + 空记事关闭自删，与任务栏引擎完全隔离）
+^!n::QuickNotebookHotkeyModule.Toggle()
+
+; 脚本启动 1.5 秒后静默预热一次（零弹窗、零CPU），保证开机后第一次 Ctrl+Alt+N 也秒开
+SetTimer(() => QuickNotebookHotkeyModule.Preload(), -1500)
+
+class QuickNotebookHotkeyModule {
+    static WindowTitle  := "Quick Notebook Overlay"
+    static ToggleMsg    := 0x8065  ; WM_APP + 101
+    static PythonwPath  := "C:\Users\26070\AppData\Local\Programs\Python\Python38\pythonw.exe"
+    static ScriptPath   := "C:\scripts\QuickNotebook\quick_notebook_ui.pyw"
+    static WorkDir      := "C:\scripts\QuickNotebook"
+    static _activateTimer := 0
+    static _activateDeadline := 0
+
+    static __New() {
+        this._activateTimer := ObjBindMethod(this, "_WaitAndActivate")
+    }
+
+    static Preload() {
+        if !FileExist(this.ScriptPath)
+            return
+        prev := DetectHiddenWindows(true)
+        hwnd := WinExist(this.WindowTitle)
+        DetectHiddenWindows(prev)
+        if hwnd
+            return
+        this._SpawnProcess('"' this.ScriptPath '" --preload')
+    }
+
+    static Toggle() {
+        SetTimer(this._activateTimer, 0)
+
+        ; 极速热通道：若驻留实例已在后台就绪，直接发 Win32 消息瞬时唤起/隐藏（约 50ms，免重新启动 Python）
+        prev := DetectHiddenWindows(true)
+        hwnd := WinExist(this.WindowTitle)
+        DetectHiddenWindows(prev)
+        if hwnd {
+            wasVisible := DllCall("User32\IsWindowVisible", "Ptr", hwnd)
+            DllCall("User32\AllowSetForegroundWindow", "UInt", 0xFFFFFFFF)
+            ok := DllCall("User32\PostMessageW", "Ptr", hwnd, "UInt", this.ToggleMsg, "UPtr", 0, "Ptr", 0)
+            if ok {
+                if !wasVisible {
+                    this._activateDeadline := A_TickCount + 1500
+                    SetTimer(this._activateTimer, 20)
+                }
+                return
+            }
+        }
+
+        if !FileExist(this.ScriptPath) {
+            try AudioHotkeyModule.ShowToast("⚠️ 找不到悬浮记事本脚本", this.ScriptPath, "F59E0B", -1, 1800)
+            return
+        }
+
+        ; 冷启动兜底（首次或用户手动退出驻留后）：解除前台锁并直接拉起（已移除 PIL，冷启动也很快）
+        DllCall("User32\AllowSetForegroundWindow", "UInt", 0xFFFFFFFF)
+        if !this._SpawnProcess('"' this.ScriptPath '"')
+            return
+
+        this._activateDeadline := A_TickCount + 2500
+        SetTimer(this._activateTimer, 25)
+    }
+
+    static _SpawnProcess(params) {
+        pyw := FileExist(this.PythonwPath) ? this.PythonwPath : "pythonw.exe"
+        launched := false
+
+        ; 通过 Explorer Shell 以普通用户权限启动（避免继承 main.ahk 的管理员权限）
+        try {
+            shell := ComObject("Shell.Application")
+            desktop := shell.Windows.FindWindowSW(0, 0, 8, 0, 1)
+            desktop.Document.Application.ShellExecute(pyw, params, this.WorkDir, "open", 1)
+            launched := true
+        }
+
+        if !launched {
+            try {
+                Run('"' pyw '" ' params, this.WorkDir)
+                launched := true
+            } catch as err {
+                try AudioHotkeyModule.ShowToast("⚠️ 启动悬浮记事本失败", err.Message, "EF4444", -1, 2000)
+                return false
+            }
+        }
+        return true
+    }
+
+    static _WaitAndActivate() {
+        if (A_TickCount > this._activateDeadline) {
+            SetTimer(this._activateTimer, 0)
+            return
+        }
+        prev := DetectHiddenWindows(false)
+        hwnd := WinExist(this.WindowTitle)
+        DetectHiddenWindows(prev)
+        if !hwnd
+            return
+
+        try {
+            WinActivate("ahk_id " hwnd)
+            if WinActive("ahk_id " hwnd) {
+                SetTimer(this._activateTimer, 0)
+            }
+        }
+    }
+}
+; #endregion [EXT-4] 悬浮 Markdown 记事本 (Ctrl + Alt + N)
