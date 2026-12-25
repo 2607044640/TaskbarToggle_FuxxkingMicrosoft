@@ -391,6 +391,7 @@ class AudioHotkeyModule {
     static _holdStartTick  := 0
     static _lastRepeatTick := 0
     static _holdTimer      := 0
+    static _chimeBuf       := 0   ; 内存 WAV 提示音缓存（首次使用时合成）
 
     static __New() {
         this._hideTimer := ObjBindMethod(this, "HideToast")
@@ -416,8 +417,54 @@ class AudioHotkeyModule {
         if isMuted {
             this.ShowToast("🔇 系统已静音", volPrefix "再按 Ctrl+Alt+M 恢复", "EF4444", vol)
         } else {
+            this.PlayUnmuteChime()
             this.ShowToast("🔊 已恢复声音", volPrefix "按 Ctrl+Alt+M 静音", "22C55E", vol)
         }
+    }
+
+    ; 温柔的两音符上行提示音（G5→D6 正弦波 + 柔和起音/指数衰减，纯内存合成，无需外部文件，异步不阻塞）
+    static PlayUnmuteChime() {
+        try {
+            if !IsObject(this._chimeBuf)
+                this._chimeBuf := this._BuildChime()
+            DllCall("winmm\PlaySoundW", "Ptr", this._chimeBuf, "Ptr", 0, "UInt", 0x4 | 0x1) ; SND_MEMORY | SND_ASYNC
+        }
+    }
+
+    static _BuildChime() {
+        rate  := 22050
+        amp   := 0.28   ; 整体音量（0~1），调小更轻柔
+        notes := [[783.99, 0.12, 12], [1174.66, 0.26, 8]]  ; [频率Hz, 时长s, 衰减速度]
+        total := 0
+        for n in notes
+            total += Round(rate * n[2])
+        dataLen := total * 2
+        buf := Buffer(44 + dataLen, 0)
+        NumPut("UInt", 0x46464952, buf, 0)         ; "RIFF"
+        NumPut("UInt", 36 + dataLen, buf, 4)
+        NumPut("UInt", 0x45564157, buf, 8)         ; "WAVE"
+        NumPut("UInt", 0x20746D66, buf, 12)        ; "fmt "
+        NumPut("UInt", 16, buf, 16)
+        NumPut("UShort", 1, buf, 20)               ; PCM
+        NumPut("UShort", 1, buf, 22)               ; mono
+        NumPut("UInt", rate, buf, 24)
+        NumPut("UInt", rate * 2, buf, 28)
+        NumPut("UShort", 2, buf, 32)
+        NumPut("UShort", 16, buf, 34)
+        NumPut("UInt", 0x61746164, buf, 36)        ; "data"
+        NumPut("UInt", dataLen, buf, 40)
+        twoPi := 8 * ATan(1)
+        pos := 44
+        for n in notes {
+            cnt := Round(rate * n[2])
+            loop cnt {
+                t := (A_Index - 1) / rate
+                env := Min(1, t / 0.012) * Exp(-t * n[3]) * Min(1, (cnt - A_Index) / (rate * 0.01))
+                NumPut("Short", Round(Sin(twoPi * n[1] * t) * env * amp * 32767), buf, pos)
+                pos += 2
+            }
+        }
+        return buf
     }
 
     static ToggleOutputDevice() {
@@ -646,6 +693,8 @@ class AudioHotkeyModule {
             if (delta > 0 && isMuted) {
                 SoundSetMute(0)
                 isMuted := 0
+                if !isRepeating
+                    this.PlayUnmuteChime()
             }
 
             newVol := Min(100, Max(0, curVol + delta))
